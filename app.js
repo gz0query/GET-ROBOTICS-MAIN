@@ -581,7 +581,11 @@ function sortProducts(items) {
   } else if (activeStoreSort === "price-desc") {
     sortedItems.sort((a, b) => b.price - a.price);
   } else {
-    sortedItems.sort((a, b) => a.featuredRank - b.featuredRank);
+    // Newest first within the same rank, so a fresh admin upload can reach
+    // the homepage's limited featured grid instead of sitting behind the
+    // built-in catalog forever.
+    sortedItems.sort((a, b) => (a.featuredRank - b.featuredRank)
+      || String(b.createdAt).localeCompare(String(a.createdAt)));
   }
   return sortedItems;
 }
@@ -2255,7 +2259,11 @@ function normalizeFirestoreProduct(documentSnapshot) {
     selarUrl: typeof data.selarUrl === "string" ? data.selarUrl.trim() : "",
     image: typeof data.image === "string" ? data.image : (typeof data.imageUrl === "string" ? data.imageUrl : ""),
     categories: categories.length ? categories : ["complete-kits"],
-    featuredRank: Number.isFinite(data.featuredRank) ? data.featuredRank : 1000,
+    // Admin uploads historically saved no featuredRank. Defaulting to 1000
+    // buried every cloud product behind the built-in catalog (ranks 1-12),
+    // so new products never reached the homepage's 4-item featured grid.
+    // Cloud products are the live catalog, so default them to the front.
+    featuredRank: Number.isFinite(data.featuredRank) ? data.featuredRank : 0,
     salesCount: Number.isFinite(data.salesCount) ? data.salesCount : 0,
     createdAt,
     inStock: data.inStock !== false && data.stockStatus !== "sold-out",
@@ -2267,7 +2275,13 @@ function mergeFirestoreProducts(documents) {
   const mergedProducts = new Map(DEFAULT_PRODUCTS.map((product) => [product.id, product]));
   documents.forEach((snapshot) => {
     const product = normalizeFirestoreProduct(snapshot);
-    if (!product || !product.title || !product.image) return;
+    if (!product || !product.title) {
+      // Never drop a cloud product silently: name the document and reason
+      // so a missing upload can be diagnosed from the console.
+      console.warn("Skipping a cloud product that cannot be displayed (missing title or invalid price).", snapshot?.id);
+      return;
+    }
+    if (!product.image) product.image = "images/logo-badge-3d.jpg";
     mergedProducts.set(product.id, product);
   });
   products = [...mergedProducts.values()];
@@ -2296,17 +2310,19 @@ let cloudProducts = [];
 
 function createFlyerCard(flyer) {
   const grid = document.querySelector("#updates-flyer-grid");
-  if (!grid || !flyer?.id || !flyer.title || !flyer.image) return null;
+  // A flyer without an image still publishes as a text card instead of
+  // vanishing from the main page without any sign it was uploaded.
+  if (!grid || !flyer?.id || !flyer.title) return null;
   const card = document.createElement("article");
   card.className = "resource-card";
   card.dataset.firestoreFlyer = flyer.id;
   const preview = document.createElement("button");
   preview.className = "flyer-preview";
   preview.type = "button";
-  preview.dataset.image = flyer.image;
+  preview.dataset.image = flyer.image || "images/logo-badge-3d.jpg";
   preview.dataset.alt = flyer.title;
   const image = document.createElement("img");
-  image.src = flyer.image;
+  image.src = flyer.image || "images/logo-badge-3d.jpg";
   image.alt = flyer.title;
   image.loading = "lazy";
   preview.append(image);
@@ -2321,7 +2337,7 @@ function createFlyerCard(flyer) {
   viewButton.className = "button flyer-lightbox-trigger";
   viewButton.type = "button";
   viewButton.textContent = "VIEW FULL FLYER";
-  viewButton.dataset.image = flyer.image;
+  viewButton.dataset.image = flyer.image || "images/logo-badge-3d.jpg";
   viewButton.dataset.alt = flyer.title;
   const enrollLink = document.createElement("a");
   enrollLink.className = "flyer-enroll-link";
@@ -2343,7 +2359,9 @@ function renderFlyers() {
 }
 
 function createVideoCard(video) {
-  if (!video?.id || !video.title || !video.videoUrl || !video.thumbnail) return null;
+  // A video without a thumbnail still publishes: the player loads its own
+  // first frame. Previously such uploads were silently skipped.
+  if (!video?.id || !video.title || !video.videoUrl) return null;
   const card = document.createElement("article");
   card.className = "video-card";
   card.dataset.category = video.category;
@@ -2351,17 +2369,23 @@ function createVideoCard(video) {
   card.dataset.firestoreVideo = video.id;
   const media = document.createElement("div");
   media.className = "video-card-media";
-  const image = document.createElement("img");
-  image.src = video.thumbnail;
-  image.alt = video.title;
-  image.loading = "lazy";
   const player = document.createElement("video");
   player.muted = true;
   player.loop = true;
   player.playsInline = true;
-  player.preload = "none";
   player.setAttribute("aria-label", video.title);
-  media.append(image, player);
+  if (video.thumbnail) {
+    const image = document.createElement("img");
+    image.src = video.thumbnail;
+    image.alt = video.title;
+    image.loading = "lazy";
+    player.preload = "none";
+    media.append(image, player);
+  } else {
+    player.preload = "metadata";
+    player.src = video.videoUrl;
+    media.append(player);
+  }
   const copy = document.createElement("div");
   copy.className = "video-card-copy";
   const title = document.createElement("h3");
@@ -2631,6 +2655,43 @@ function removeCachedAdminDocument(type, id) {
   const listIds = { products: "#admin-products-list", videos: "#admin-videos-list", updates: "#admin-updates-list" };
   renderAdminList(listIds[type], type);
   return cached;
+}
+
+// The admin list is cache-first for speed, which used to make a failed
+// cloud write look published in this browser while the main page (which
+// only reads Firestore) never saw it. Snapshot before a write and roll
+// the cache back if the cloud write fails, so the admin list only ever
+// shows what is actually live.
+function snapshotAdminDocuments(type) {
+  try {
+    return JSON.parse(JSON.stringify(adminDocuments[type]));
+  } catch (error) {
+    return [...adminDocuments[type]];
+  }
+}
+
+function restoreAdminDocuments(type, snapshot) {
+  adminDocuments[type] = snapshot;
+  writeAdminCache(`collection:${type}`, adminDocuments[type]);
+  const listIds = { products: "#admin-products-list", videos: "#admin-videos-list", updates: "#admin-updates-list" };
+  renderAdminList(listIds[type], type);
+}
+
+// Read a just-written document back from Firestore and confirm the fields
+// the main page needs in order to display it are really there.
+async function verifyCloudDocument(type, id, requiredFields) {
+  if (!db || !getDoc) return false;
+  try {
+    const snapshot = await getDoc(doc(db, adminCollections[type], id));
+    if (!snapshot.exists()) return false;
+    const data = snapshot.data();
+    return requiredFields.every((field) => data[field] !== undefined && data[field] !== "");
+  } catch (error) {
+    // A failed read-back must not undo a write that already succeeded;
+    // report it as unverified instead of unpublished.
+    console.warn("Live verification read-back failed.", error);
+    return false;
+  }
 }
 
 function lockAdminTools() {
@@ -3095,14 +3156,12 @@ document.querySelector("#admin-products-list")?.addEventListener("click", async 
     return;
   }
   const item = adminDocuments.products.find((entry) => entry.id === id);
+  const previousProducts = snapshotAdminDocuments("products");
   try {
     if (button.dataset.adminDelete) {
       removeCachedAdminDocument("products", id);
       setAdminStatus("Saved locally; syncing product deletion to Cloud.");
-      if (!db) {
-        setAdminStatus("Product removed from this browser only; Cloud is unavailable.", true);
-        return;
-      }
+      if (!db) throw new Error("Cloud is unavailable.");
       await deleteDoc(doc(db, adminCollections.products, id));
       setAdminStatus("Saved to Cloud! Product deleted.");
     } else {
@@ -3114,10 +3173,7 @@ document.querySelector("#admin-products-list")?.addEventListener("click", async 
       };
       saveCachedAdminDocument("products", id, updatedProduct);
       setAdminStatus("Saved locally; syncing stock change to Cloud.");
-      if (!db) {
-        setAdminStatus("Stock change saved to this browser only; Cloud is unavailable.", true);
-        return;
-      }
+      if (!db) throw new Error("Cloud is unavailable.");
       await updateDoc(doc(db, adminCollections.products, id), {
         inStock: !inStock,
         stockStatus: inStock ? "in-stock" : "sold-out",
@@ -3126,7 +3182,8 @@ document.querySelector("#admin-products-list")?.addEventListener("click", async 
     }
   } catch (error) {
     console.error("Unable to update the cloud product.", error);
-    setAdminStatus(`Change is saved in this browser, but Cloud update failed: ${error.message}`, true);
+    restoreAdminDocuments("products", previousProducts);
+    setAdminStatus(`Change was NOT published: ${error.message} The live site still shows the previous state.`, true);
   }
 });
 
@@ -3135,18 +3192,17 @@ document.querySelector("#admin-products-list")?.addEventListener("click", async 
   list?.addEventListener("click", async (event) => {
     const id = event.target.closest("[data-admin-delete]")?.dataset.adminDelete;
     if (!id) return;
+    const previousEntries = snapshotAdminDocuments(type);
     try {
       removeCachedAdminDocument(type, id);
       setAdminStatus("Saved locally; syncing removal to Cloud.");
-      if (!db) {
-        setAdminStatus("Removal saved to this browser only; Cloud is unavailable.", true);
-        return;
-      }
+      if (!db) throw new Error("Cloud is unavailable.");
       await deleteDoc(doc(db, adminCollections[type], id));
       setAdminStatus("Saved to Cloud! Entry deleted.");
     } catch (error) {
       console.error(`Unable to delete cloud ${type}.`, error);
-      setAdminStatus(`Removal is saved in this browser, but Cloud update failed: ${error.message}`, true);
+      restoreAdminDocuments(type, previousEntries);
+      setAdminStatus(`Removal was NOT published: ${error.message} The live site still shows the entry.`, true);
     }
   });
 });
@@ -3157,6 +3213,7 @@ document.querySelector("#admin-product-form")?.addEventListener("submit", async 
   const submit = form.querySelector('[type="submit"]');
   submit.disabled = true;
   let savedLocally = false;
+  let previousProducts = null;
   try {
     const values = readFormValues(form);
     const editId = String(values.editId || "").trim();
@@ -3174,6 +3231,9 @@ document.querySelector("#admin-product-form")?.addEventListener("submit", async 
     const image = await imageFromForm(form, "imageFile", "imageUrl", form.dataset.currentImage);
     const category = String(values.category || "complete-kits");
     const inStock = values.stockStatus === "in-stock";
+    const existingProduct = editId
+      ? adminDocuments.products.find((entry) => entry.id === editId)?.data
+      : null;
     const productData = {
       title,
       sku,
@@ -3184,8 +3244,12 @@ document.querySelector("#admin-product-form")?.addEventListener("submit", async 
       categories: [category],
       inStock,
       stockStatus: inStock ? "in-stock" : "sold-out",
+      // Rank 0 puts a new upload at the front of the homepage featured
+      // grid; edits keep whatever rank the product already had.
+      featuredRank: Number.isFinite(existingProduct?.featuredRank) ? existingProduct.featuredRank : 0,
     };
     const productId = editId || sku;
+    previousProducts = snapshotAdminDocuments("products");
     savedLocally = saveCachedAdminDocument("products", productId, {
       ...productData,
       ...(!editId ? { createdAt: new Date().toISOString() } : {}),
@@ -3198,16 +3262,18 @@ document.querySelector("#admin-product-form")?.addEventListener("submit", async 
       ...productData,
       ...(!editId ? { createdAt: serverTimestamp() } : {}),
     }, { merge: true });
+    const verified = await verifyCloudDocument("products", productId, ["title", "image", "price"]);
     form.reset();
     form.elements.sku.readOnly = false;
     delete form.dataset.currentImage;
     form.querySelector('[type="submit"]').textContent = "ADD PRODUCT";
-    setAdminStatus("Saved to Cloud! Product changes are now live.");
+    setAdminStatus(verified
+      ? "Saved to Cloud and verified live. The product now appears on the shop and homepage."
+      : "Saved to Cloud, but live verification could not confirm it yet. Refresh the shop page to check.", !verified);
   } catch (error) {
     console.error("Unable to save the cloud product.", error);
-    setAdminStatus(savedLocally
-      ? "Product is saved in this browser, but Cloud sync failed."
-      : `Product save failed: ${error.message}`, true);
+    if (savedLocally && previousProducts) restoreAdminDocuments("products", previousProducts);
+    setAdminStatus(`Product was NOT published: ${error.message} Nothing was changed on the live site; fix the cause and submit again.`, true);
   } finally {
     submit.disabled = false;
   }
@@ -3219,6 +3285,7 @@ document.querySelector("#admin-video-form")?.addEventListener("submit", async (e
   const submit = form.querySelector('[type="submit"]');
   submit.disabled = true;
   let savedLocally = false;
+  let previousVideos = null;
   try {
     const values = readFormValues(form);
     const videoUrl = String(values.videoUrl || "").trim();
@@ -3244,6 +3311,7 @@ document.querySelector("#admin-video-form")?.addEventListener("submit", async (e
       socialUrl,
       thumbnail,
     };
+    previousVideos = snapshotAdminDocuments("videos");
     savedLocally = saveCachedAdminDocument("videos", videoRef.id, {
       ...videoData,
       createdAt: new Date().toISOString(),
@@ -3253,13 +3321,15 @@ document.querySelector("#admin-video-form")?.addEventListener("submit", async (e
       : "Saving video to Cloud; local backup is unavailable.");
     if (!db) throw new Error("Cloud is unavailable.");
     await setDoc(videoRef, { ...videoData, createdAt: serverTimestamp() });
+    const verified = await verifyCloudDocument("videos", videoRef.id, ["title", "videoUrl"]);
     form.reset();
-    setAdminStatus("Saved to Cloud! The video is live in the classroom hub.");
+    setAdminStatus(verified
+      ? "Saved to Cloud and verified live. The video now appears in the classroom hub."
+      : "Saved to Cloud, but live verification could not confirm it yet. Refresh the main page to check.", !verified);
   } catch (error) {
     console.error("Unable to save the classroom video.", error);
-    setAdminStatus(savedLocally
-      ? "Video is saved in this browser, but Cloud sync failed."
-      : `Video save failed: ${error.message}`, true);
+    if (savedLocally && previousVideos) restoreAdminDocuments("videos", previousVideos);
+    setAdminStatus(`Video was NOT published: ${error.message} Nothing was changed on the live site; fix the cause and submit again.`, true);
   } finally {
     submit.disabled = false;
   }
@@ -3271,6 +3341,7 @@ document.querySelector("#admin-update-form")?.addEventListener("submit", async (
   const submit = form.querySelector('[type="submit"]');
   submit.disabled = true;
   let savedLocally = false;
+  let previousUpdates = null;
   try {
     const values = readFormValues(form);
     const image = await imageFromForm(form, "flyerFile", "flyerUrl");
@@ -3282,6 +3353,7 @@ document.querySelector("#admin-update-form")?.addEventListener("submit", async (
       image,
       showInHero: form.querySelector('[name="showInHero"]').checked,
     };
+    previousUpdates = snapshotAdminDocuments("updates");
     savedLocally = saveCachedAdminDocument("updates", updateRef.id, {
       ...updateData,
       createdAt: new Date().toISOString(),
@@ -3291,13 +3363,15 @@ document.querySelector("#admin-update-form")?.addEventListener("submit", async (
       : "Saving flyer to Cloud; local backup is unavailable.");
     if (!db) throw new Error("Cloud is unavailable.");
     await setDoc(updateRef, { ...updateData, createdAt: serverTimestamp() });
+    const verified = await verifyCloudDocument("updates", updateRef.id, ["title", "image"]);
     form.reset();
-    setAdminStatus("Saved to Cloud! The flyer and update are now live.");
+    setAdminStatus(verified
+      ? "Saved to Cloud and verified live. The flyer now appears on the main page."
+      : "Saved to Cloud, but live verification could not confirm it yet. Refresh the main page to check.", !verified);
   } catch (error) {
     console.error("Unable to save the flyer or update.", error);
-    setAdminStatus(savedLocally
-      ? "Flyer is saved in this browser, but Cloud sync failed."
-      : `Flyer save failed: ${error.message}`, true);
+    if (savedLocally && previousUpdates) restoreAdminDocuments("updates", previousUpdates);
+    setAdminStatus(`Flyer was NOT published: ${error.message} Nothing was changed on the live site; fix the cause and submit again.`, true);
   } finally {
     submit.disabled = false;
   }
@@ -3609,9 +3683,24 @@ document.querySelector("#admin-restore-defaults")?.addEventListener("click", asy
   }
 });
 
+// If a live collection fails to load (offline, rules, quota), say so on
+// the page instead of silently showing the built-in catalog, which looks
+// exactly like "the admin upload never appeared".
+let syncNoticeShown = false;
+function showSyncNotice() {
+  if (syncNoticeShown || !document.body) return;
+  syncNoticeShown = true;
+  const notice = document.createElement("p");
+  notice.setAttribute("role", "status");
+  notice.textContent = "Live updates could not be loaded, so you are seeing the saved catalog. Check your connection and refresh.";
+  notice.style.cssText = "margin:0;padding:10px 16px;background:#fff3cd;color:#664d03;font:600 14px/1.4 system-ui,sans-serif;text-align:center;";
+  document.body.prepend(notice);
+}
+
 function connectFirestore() {
   if (!db) {
     console.warn("Firebase is not configured; using the local catalog, videos, and flyers.");
+    showSyncNotice();
     return;
   }
   try {
@@ -3621,6 +3710,7 @@ function connectFirestore() {
       subscribeToAdminCollection("products", snapshot);
     }, (error) => {
       console.error("Unable to load cloud products; showing the local catalog.", error);
+      showSyncNotice();
     });
     onSnapshot(collection(db, "getrobotics_videos"), (snapshot) => {
       cloudVideos = snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() }));
@@ -3628,6 +3718,7 @@ function connectFirestore() {
       subscribeToAdminCollection("videos", snapshot);
     }, (error) => {
       console.error("Unable to load cloud classroom videos; showing the local videos.", error);
+      showSyncNotice();
     });
     onSnapshot(collection(db, "getrobotics_updates"), (snapshot) => {
       cloudUpdates = snapshot.docs.map((entry) => {
@@ -3646,6 +3737,7 @@ function connectFirestore() {
       subscribeToAdminCollection("updates", snapshot);
     }, (error) => {
       console.error("Unable to load cloud flyers; showing the official local flyers.", error);
+      showSyncNotice();
     });
     onSnapshot(doc(db, "getrobotics_settings", "main"), (snapshot) => {
       if (snapshot.exists()) {
@@ -3663,6 +3755,7 @@ function connectFirestore() {
     });
   } catch (error) {
     console.error("Unable to subscribe to Firestore storefront updates.", error);
+    showSyncNotice();
   }
 }
 
